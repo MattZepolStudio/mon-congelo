@@ -150,6 +150,9 @@ label.f { display: flex; flex-direction: column; gap: 6px; font-weight: 600; fon
 .metabtn { text-align: left; background: var(--surface); border: 1px solid var(--accent); border-radius: 14px; padding: 10px 12px; }
 .metabtn small { display: block; color: var(--accent); font-size: .8rem; }
 .metabtn strong { font-size: 1rem; }
+.nomline { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.nomline .name { min-width: 0; }
+.nomline .linkbtn { flex: none; padding: 10px 0; }
 .namerow { display: flex; gap: 8px; align-items: stretch; }
 .namerow input { flex: 1; min-width: 0; padding: 14px; border-radius: 14px; border: 1px solid var(--line); background: var(--surface); font-size: 1.05rem; }
 .scanbtn { flex: none; width: 64px; border: none; border-radius: 14px; background: var(--accent-soft); color: var(--accent); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; font-weight: 700; }
@@ -251,6 +254,7 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = initializeFirestore(app, { localCache: persistentLocalCache() });
+const VERSION = "1.1";
 const produitsRef = collection(db, "produits");
 const reglagesRef = doc(db, "reglages", "general");
 
@@ -538,7 +542,8 @@ function openItem(n) {
   const c = catOf(i.cat);
   let qte = i.qte;
   open(`${head(`N° ${i.n}`)}
-    <div class="name" style="font-size:1.4rem">${c.ic} ${esc(i.nom)}</div>
+    <div class="nomline" id="dNomLine"><div class="name" style="font-size:1.4rem">${c.ic} ${esc(i.nom)}</div><button type="button" class="linkbtn" id="dNomEdit">Modifier</button></div>
+    <div class="namerow" id="dNomRow" hidden><input id="dNom" aria-label="Nom du produit" value="${esc(i.nom)}" autocomplete="off" enterkeyhint="done"></div>
     <div class="detail-meta">
       <div><small>Congelé le</small><strong>${fmtDate(i.date)}</strong></div>
       <div><small>Depuis</small><strong>${ageText(ageDays(i.date))}</strong></div>
@@ -553,6 +558,8 @@ function openItem(n) {
         <button type="button" id="dPlus" aria-label="Plus">+</button></div></div>
     <button class="primary" id="dOk">Enregistrer</button>
     <div id="dDel"><button class="danger" id="dAll" style="width:100%">Tout est mangé, retirer du congélateur</button></div>`);
+  $("#dNomEdit").onclick = () => { $("#dNomLine").hidden = true; $("#dNomRow").hidden = false; const x = $("#dNom"); x.focus(); x.setSelectionRange(x.value.length, x.value.length); };
+  $("#dNom").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); $("#dOk").click(); } });
   $("#dCat").onclick = () => { $("#dTirs").hidden = true; $("#dCats").hidden = !$("#dCats").hidden; };
   $("#dTir").onclick = () => { $("#dCats").hidden = true; $("#dTirs").hidden = !$("#dTirs").hidden; };
   $("#dTirs").addEventListener("click", e => {
@@ -577,7 +584,16 @@ function openItem(n) {
   $("#dAll").onclick = askDelete;
   $("#dOk").onclick = () => {
     if (qte === 0) return askDelete();
-    updateDoc(doc(produitsRef, String(n)), { qte }).catch(denied); close(); toast("Quantité mise à jour");
+    const nom = $("#dNom").value.trim();
+    if (!nom) { $("#dNom").placeholder = "Indiquez le nom du produit"; $("#dNom").focus(); return; }
+    // updateDoc ne touche que les champs modifiés : le reste du produit est conservé
+    const chg = {};
+    if (nom !== i.nom) chg.nom = nom;
+    if (qte !== i.qte) chg.qte = qte;
+    close();
+    if (!Object.keys(chg).length) return;
+    updateDoc(doc(produitsRef, String(n)), chg).catch(denied);
+    toast(chg.nom && chg.qte ? "Produit mis à jour" : chg.nom ? "Nom modifié" : "Quantité mise à jour");
   };
 }
 
@@ -589,7 +605,8 @@ function openSettings() {
         <output id="sT">${state.tiroirs}</output><button type="button" id="sPlus" aria-label="Plus">+</button></div></div>
     <button class="primary" data-close>Terminé</button>
     <p class="account">Connecté avec ${esc(auth.currentUser?.email || "")}</p>
-    <button class="ghost" id="sOut">Se déconnecter</button>`);
+    <button class="ghost" id="sOut">Se déconnecter</button>
+    <p class="account">Version ${VERSION}</p>`);
   const upd = () => { $("#sT").textContent = state.tiroirs; setDoc(reglagesRef, { tiroirs: state.tiroirs }, { merge: true }).catch(denied); };
   $("#sMoins").onclick = () => { state.tiroirs = Math.max(1, state.tiroirs - 1); upd(); };
   $("#sPlus").onclick = () => { state.tiroirs = Math.min(12, state.tiroirs + 1); upd(); };
