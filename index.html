@@ -150,6 +150,11 @@ label.f { display: flex; flex-direction: column; gap: 6px; font-weight: 600; fon
 .metabtn { text-align: left; background: var(--surface); border: 1px solid var(--accent); border-radius: 14px; padding: 10px 12px; }
 .metabtn small { display: block; color: var(--accent); font-size: .8rem; }
 .metabtn strong { font-size: 1rem; }
+.ligne { display: flex; align-items: center; justify-content: space-between; gap: 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 10px 12px; }
+.ligne > div { min-width: 0; overflow-wrap: anywhere; }
+.ligne small { display: block; color: var(--muted); font-size: .85rem; }
+.ligne .ghost { flex: none; padding: 10px 14px; color: var(--accent); }
+.ligne input { flex: none; width: 26px; height: 26px; accent-color: var(--accent); }
 .nomline { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .nomline .name { min-width: 0; }
 .nomline .linkbtn { flex: none; padding: 10px 0; }
@@ -212,7 +217,7 @@ label.f { display: flex; flex-direction: column; gap: 6px; font-weight: 600; fon
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
-import { initializeFirestore, persistentLocalCache, collection, doc, onSnapshot, runTransaction, updateDoc, deleteDoc, setDoc } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import { initializeFirestore, persistentLocalCache, collection, doc, onSnapshot, runTransaction, updateDoc, deleteDoc, setDoc, writeBatch } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
 const CATS = [
   { id: "viande", nom: "Viande", ic: "🥩" },
@@ -254,11 +259,13 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = initializeFirestore(app, { localCache: persistentLocalCache() });
-const VERSION = "1.1";
+const VERSION = "1.2";
 const produitsRef = collection(db, "produits");
+const corbeilleRef = collection(db, "corbeille");
+const JOURS_CORBEILLE = 30;
 const reglagesRef = doc(db, "reglages", "general");
 
-let state = { items: [], tiroirs: 3 };
+let state = { items: [], tiroirs: 3, corbeille: [] };
 let unsubs = [];
 let loaded = { produits: false, reglages: false };
 
@@ -272,10 +279,10 @@ function showApp() { $("#login").hidden = true; $("#main").hidden = false; $("#b
 
 function denied(err) {
   console.error(err);
-  unsubs.forEach(u => u()); unsubs = [];
-  if (err && err.code === "permission-denied")
+  if (err && err.code === "permission-denied") {
+    unsubs.forEach(u => u()); unsubs = [];
     showLogin(`Le compte ${auth.currentUser?.email || ""} n'a pas accès à ce congélateur.`, true);
-  else toast("Problème de connexion, réessayez");
+  } else toast("Problème de connexion, réessayez");
 }
 
 onAuthStateChanged(auth, user => {
@@ -290,6 +297,16 @@ onAuthStateChanged(auth, user => {
   unsubs.push(onSnapshot(reglagesRef, snap => {
     state.tiroirs = snap.data()?.tiroirs || 3; loaded.reglages = true; render();
   }, denied));
+  let purge = false;
+  unsubs.push(onSnapshot(corbeilleRef, snap => {
+    state.corbeille = snap.docs.map(d => ({ ...d.data(), id: d.id })).sort((a, b) => b.retireLe - a.retireLe);
+    if (purge) return;
+    purge = true;
+    // Seuls les produits retirés depuis plus de 30 jours sont effacés pour de bon
+    const limite = Date.now() - JOURS_CORBEILLE * 86400000;
+    state.corbeille.filter(c => typeof c.retireLe === "number" && c.retireLe < limite)
+      .forEach(c => deleteDoc(doc(corbeilleRef, c.id)).catch(console.error));
+  }, console.error));
 });
 
 async function login() {
@@ -375,17 +392,105 @@ function toastAnnuler(msg, onUndo) {
   $("#tUndo").onclick = () => { clearTimeout(toast.t); $("#toastHost").innerHTML = ""; onUndo(); };
   clearTimeout(toast.t); toast.t = setTimeout(() => $("#toastHost").innerHTML = "", 6000);
 }
-async function retirer(n) {
+/* Retirer = déplacer dans la corbeille (les deux écritures passent ensemble, ou aucune) */
+function retirer(n) {
   const i = state.items.find(x => x.n === n); if (!i) return;
-  const copie = { ...i };
-  try { await deleteDoc(doc(produitsRef, String(n))); } catch (e) { return denied(e); }
+  const ref = doc(corbeilleRef), lot = writeBatch(db);
+  lot.set(ref, { ...i, retireLe: Date.now() });
+  lot.delete(doc(produitsRef, String(n)));
+  const envoi = lot.commit().then(() => true, e => { console.error(e); toast("Le produit n'a pas pu être retiré, réessayez"); return false; });
   toastAnnuler(`N° ${n} retiré`, async () => {
-    try {
-      const pris = state.items.some(x => x.n === n);
-      if (!pris) { await setDoc(doc(produitsRef, String(n)), copie); toast(`N° ${n} remis dans la liste`); }
-      else { const m = await ajouterProduit({ ...copie, n: undefined }); toast(`Remis sous le n° ${m} (le ${n} a été repris)`); }
-    } catch (e) { denied(e); }
+    if (!navigator.onLine) return toast("Pas de connexion : il est dans la corbeille");
+    if (await envoi) remettre(ref.id);
   });
+}
+/* Remet un produit de la corbeille, sous son numéro s'il est libre, sinon le plus petit libre */
+async function remettre(id) {
+  if (!navigator.onLine) return toast("Pas de connexion, réessayez plus tard");
+  const pris = new Set(state.items.map(i => i.n));
+  try {
+    const r = await runTransaction(db, async tx => {
+      const ref = doc(corbeilleRef, id), c = await tx.get(ref);
+      if (!c.exists()) return null;
+      const { retireLe, ...p } = c.data();
+      let n = p.n;
+      if ((await tx.get(doc(produitsRef, String(n)))).exists()) {
+        for (n = 1; ; n++) {
+          if (pris.has(n)) continue;
+          if (!(await tx.get(doc(produitsRef, String(n)))).exists()) break;
+        }
+      }
+      tx.set(doc(produitsRef, String(n)), { ...p, n });
+      tx.delete(ref);
+      return { n, avant: p.n, nom: p.nom };
+    });
+    if (!r) { close(); return toast("Déjà remis dans la liste"); }
+    if (r.n === r.avant) { close(); toast(`N° ${r.n} remis dans la liste`); }
+    else showNumber(r.n, r.nom, `Le n° ${r.avant} est maintenant pris par un autre produit.`);
+  } catch (e) { console.error(e); toast("Ça n'a pas marché, réessayez"); }
+}
+function openCorbeille() {
+  const l = state.corbeille;
+  open(`${head("Corbeille")}
+    <p class="hint" style="text-align:left">Les produits retirés restent ici ${JOURS_CORBEILLE} jours.</p>
+    ${l.length ? `<div class="list">${l.map(c => {
+      const j = Math.floor((Date.now() - c.retireLe) / 86400000);
+      return `<div class="ligne"><div><b>${catOf(c.cat).ic} ${esc(c.nom)}</b><small>N° ${c.n} · retiré ${j <= 0 ? "aujourd'hui" : j === 1 ? "hier" : `il y a ${j} jours`}</small></div><button class="ghost" data-remettre="${esc(c.id)}">Remettre</button></div>`;
+    }).join("")}</div>` : `<div class="empty">La corbeille est vide.</div>`}`);
+  $(".sheet").addEventListener("click", e => {
+    const b = e.target.closest("[data-remettre]"); if (!b) return;
+    b.disabled = true; remettre(b.dataset.remettre).finally(() => { b.disabled = false; });
+  });
+}
+
+/* Sauvegarde dans un fichier */
+function sauvegarder() {
+  if (!loaded.produits) return toast("La liste n'est pas encore chargée");
+  const d = new Date(), jour = [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(x => String(x).padStart(2, "0")).join("-");
+  const contenu = { appli: "mon-congelo", date: d.toISOString(), tiroirs: state.tiroirs, produits: state.items };
+  const url = URL.createObjectURL(new Blob([JSON.stringify(contenu, null, 2)], { type: "application/json" }));
+  const a = document.createElement("a"); a.href = url; a.download = `mon-congelo-${jour}.json`;
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
+  toast(`Sauvegarde de ${state.items.length} produit${state.items.length > 1 ? "s" : ""} lancée`);
+}
+async function lireSauvegarde(fichier) {
+  let brut;
+  try {
+    const j = JSON.parse(await fichier.text());
+    if (j.appli !== "mon-congelo" || !Array.isArray(j.produits)) throw 0;
+    brut = j.produits;
+  } catch (e) { return toast("Ce fichier n'est pas une sauvegarde de Mon Congélo"); }
+  if (!loaded.produits) return toast("La liste n'est pas encore chargée");
+  const valides = brut.filter(p => p && Number.isInteger(p.n) && p.n > 0 && typeof p.nom === "string" && p.nom.trim() && /^\d{4}-\d{2}-\d{2}$/.test(p.date))
+    .map(p => ({ n: p.n, nom: p.nom.trim(), cat: catOf(p.cat).id, tiroir: Math.max(1, parseInt(p.tiroir) || 1), qte: Math.max(1, Number(p.qte) || 1), date: p.date, ...(p.code ? { code: String(p.code) } : {}) }));
+  const actuels = new Map(state.items.map(i => [i.n, i]));
+  const absents = valides.filter(p => !actuels.has(p.n)).sort((a, b) => a.n - b.n);
+  const repris = valides.filter(p => { const a = actuels.get(p.n); return a && a.nom !== p.nom && a.date !== p.date; });
+  const note = repris.length ? `<p class="hint" style="text-align:left">Laissés de côté, car leur numéro sert maintenant à un autre produit : ${repris.map(p => `n° ${p.n} ${esc(p.nom)}`).join(", ")}.</p>` : "";
+  if (!absents.length) return open(`${head("Remettre une sauvegarde")}<p class="hint">Il n'y a aucun produit à remettre.</p>${note}<button class="primary" data-close>Fermer</button>`);
+  open(`${head("Remettre une sauvegarde")}
+    <p class="hint" style="text-align:left">Ces produits ne sont plus dans la liste. Décochez ceux qui ont été mangés. Les produits actuels ne changent pas.</p>
+    <div class="list">${absents.map(p => `<label class="ligne"><div><b>${catOf(p.cat).ic} ${esc(p.nom)}</b><small>N° ${p.n} · Tiroir ${p.tiroir} · × ${p.qte}</small></div><input type="checkbox" checked value="${p.n}"></label>`).join("")}</div>
+    ${note}
+    <button class="primary" id="rOk">Remettre les produits cochés</button>`);
+  $("#rOk").onclick = async () => {
+    const coches = new Set([...document.querySelectorAll(".ligne input:checked")].map(x => +x.value));
+    const choix = absents.filter(p => coches.has(p.n));
+    if (!choix.length) return close();
+    if (!navigator.onLine) return toast("Pas de connexion, réessayez plus tard");
+    const b = $("#rOk"); b.disabled = true; b.textContent = "Un instant…";
+    let remis = 0;
+    try {
+      for (let k = 0; k < choix.length; k += 50) remis += await runTransaction(db, async tx => {
+        const part = choix.slice(k, k + 50);
+        const vus = await Promise.all(part.map(p => tx.get(doc(produitsRef, String(p.n)))));
+        const libres = part.filter((_, x) => !vus[x].exists());   // jamais d'écrasement
+        libres.forEach(p => tx.set(doc(produitsRef, String(p.n)), p));
+        return libres.length;
+      });
+      close(); toast(`${remis} produit${remis > 1 ? "s" : ""} remis dans la liste`);
+    } catch (e) { console.error(e); b.disabled = false; b.textContent = "Réessayer"; toast("Tout n'a pas pu être remis, réessayez"); }
+  };
 }
 function close() { $("#modal").innerHTML = ""; }
 function open(html) {
@@ -528,8 +633,8 @@ async function chercherProduit(code) {
   } catch (e) { return null; }
 }
 
-function showNumber(n, nom) {
-  open(`${head("C'est noté !")}
+function showNumber(n, nom, info) {
+  open(`${head("C'est noté !")}${info ? `<p class="hint">${esc(info)}</p>` : ""}
     <p class="hint">Écrivez ce numéro sur le sachet de <strong>${esc(nom)}</strong></p>
     <div class="bignum"><b>${n}</b></div>
     <p class="hint">Au marqueur permanent, sur une zone bien visible.</p>
@@ -576,7 +681,7 @@ function openItem(n) {
   $("#dMoins").onclick = () => { qte = Math.max(0, qte - 1); upd(); };
   $("#dPlus").onclick = () => { qte++; upd(); };
   const askDelete = () => {
-    $("#dDel").innerHTML = `<div class="confirm"><p>Retirer « ${esc(i.nom)} » (n° ${i.n}) de la liste ?</p>
+    $("#dDel").innerHTML = `<div class="confirm"><p>Retirer « ${esc(i.nom)} » (n° ${i.n}) de la liste ? Il restera 30 jours dans la corbeille.</p>
       <div class="row"><button class="ghost" id="cNo">Annuler</button><button class="danger" id="cYes">Oui, retirer</button></div></div>`;
     $("#cNo").onclick = () => openItem(n);
     $("#cYes").onclick = () => { close(); retirer(n); };
@@ -604,12 +709,20 @@ function openSettings() {
       <div class="stepper"><button type="button" id="sMoins" aria-label="Moins">−</button>
         <output id="sT">${state.tiroirs}</output><button type="button" id="sPlus" aria-label="Plus">+</button></div></div>
     <button class="primary" data-close>Terminé</button>
+    <button class="ghost" id="sCorb">🗑️ Corbeille${state.corbeille.length ? ` (${state.corbeille.length})` : ""}</button>
+    <button class="ghost" id="sSave">💾 Sauvegarder ma liste</button>
+    <button class="ghost" id="sLoad">📂 Remettre une sauvegarde</button>
+    <input type="file" id="sFile" hidden>
     <p class="account">Connecté avec ${esc(auth.currentUser?.email || "")}</p>
     <button class="ghost" id="sOut">Se déconnecter</button>
     <p class="account">Version ${VERSION}</p>`);
   const upd = () => { $("#sT").textContent = state.tiroirs; setDoc(reglagesRef, { tiroirs: state.tiroirs }, { merge: true }).catch(denied); };
   $("#sMoins").onclick = () => { state.tiroirs = Math.max(1, state.tiroirs - 1); upd(); };
   $("#sPlus").onclick = () => { state.tiroirs = Math.min(12, state.tiroirs + 1); upd(); };
+  $("#sCorb").onclick = openCorbeille;
+  $("#sSave").onclick = sauvegarder;
+  $("#sLoad").onclick = () => $("#sFile").click();
+  $("#sFile").onchange = e => { const x = e.target.files[0]; if (x) lireSauvegarde(x); };
   $("#sOut").onclick = () => { close(); signOut(auth); };
 }
 
